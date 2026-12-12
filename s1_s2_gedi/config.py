@@ -9,20 +9,26 @@ from pathlib import Path
 class Config():
 
     __HF_REPO_ID__ = 'WindyTheNguyen/camau-s1-s2-gedi'
-    __YEARS__ = [2019, 2020, 2021, 2022, 2023, 2024]
     __WINDOW_START__ = '07-25'
     __TILE_KM2__ = 10000
     __PIECE_SHAPE__ = 'rectangle'
     __SNAP_DEG__ = 0.1
     __MIN_PIECE_MANGROVE_KM2__ = 10
+    __MIN_PIECE_UPLAND_KM2__ = 10
+    __MIN_PIECE_WETLAND_KM2__ = 10
     __MAX_EXPORT_KM2__ = 20000
 
     __MIN_SENSITIVITY__ = 0.95
     __MANGROVE_MIN_FRACTION__ = 1.0
+    __UPLAND_TROPICAL_MIN_FRACTION__ = 1.0
+    __WETLAND_MIN_FRACTION__ = 1.0
     __S2_MAX_CLOUD__ = 20
     __MAX_SITE_KM2__ = 10000
     __ALLOW_BIG_EXPORTS__ = True
     __S2_BANDS__ = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12']
+    __LANDSAT_BANDS__ = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7']
+    __CANOPY_BAND__ = 'Canopy height'
+    __CANOPY_YEAR__ = 2020 # the ETH global canopy height map only exists for this year
     __EXPORT_TRANSFORM__ = [10, 0, 0, 0, -10, 0]
 
     __NODATA__ = -9999
@@ -115,6 +121,22 @@ class Config():
     def set_min_piece_mangrove_km2(cls, value):
         cls.__MIN_PIECE_MANGROVE_KM2__ = value
 
+    @classmethod
+    def get_min_piece_upland_km2(cls):
+        return cls.__MIN_PIECE_UPLAND_KM2__
+
+    @classmethod
+    def set_min_piece_upland_km2(cls, value):
+        cls.__MIN_PIECE_UPLAND_KM2__ = value
+
+    @classmethod
+    def get_min_piece_wetland_km2(cls):
+        return cls.__MIN_PIECE_WETLAND_KM2__
+
+    @classmethod
+    def set_min_piece_wetland_km2(cls, value):
+        cls.__MIN_PIECE_WETLAND_KM2__ = value
+
     # --- MAX_EXPORT_KM2 ---
     @classmethod
     def get_max_export_km2(cls):
@@ -141,6 +163,22 @@ class Config():
     @classmethod
     def set_mangrove_min_fraction(cls, value):
         cls.__MANGROVE_MIN_FRACTION__ = value
+
+    @classmethod
+    def get_upland_min_fraction(cls):
+        return cls.__UPLAND_TROPICAL_MIN_FRACTION__
+
+    @classmethod
+    def set_upland_min_fraction(cls, value):
+        cls.__UPLAND_TROPICAL_MIN_FRACTION__ = value
+
+    @classmethod
+    def get_wetland_min_fraction(cls):
+        return cls.__WETLAND_MIN_FRACTION__
+
+    @classmethod
+    def set_wetland_min_fraction(cls, value):
+        cls.__WETLAND_MIN_FRACTION__ = value
 
     # --- S2_MAX_CLOUD ---
     @classmethod
@@ -177,6 +215,48 @@ class Config():
     @classmethod
     def set_s2_bands(cls, value):
         cls.__S2_BANDS__ = list(value)
+
+    @classmethod
+    def get_landsat_bands(cls):
+        return list(cls.__LANDSAT_BANDS__)
+
+    @classmethod
+    def set_landsat_bands(cls, value):
+        cls.__LANDSAT_BANDS__ = list(value)
+
+    # --- BAND / MASK OPTIONS ---
+    @classmethod
+    def get_band_options(cls):
+        # satellites build_dataset knows, in the order their bands are stacked
+        return ['Sentinel-2', 'Sentinel-1', 'Landsat', cls.get_canopy_band(), 'DEM']
+
+    @classmethod
+    def get_band_codes(cls):
+        # short codes used in file and folder names
+        return {'Sentinel-2': 'S2', 'Sentinel-1': 'S1', 'Landsat': 'L8', cls.get_canopy_band(): 'CH', 'DEM': 'DEM'}
+
+    @classmethod
+    def get_mask_options(cls):
+        return ['Mangrove', 'Wetland', 'Upland Tropical']
+
+    @classmethod
+    def get_mask_worldcover_classes(cls):
+        # ESA WorldCover class each mask keeps
+        return {'Mangrove': 95, 'Wetland': 90, 'Upland Tropical': 10}
+
+    @classmethod
+    def get_mask_codes(cls):
+        # Mangrove has no code so the original S1_S2_GEDI names stay unchanged
+        return {'Mangrove': '', 'Wetland': 'Wetland', 'Upland Tropical': 'UplandTropical'}
+
+    # --- CANOPY_BAND / CANOPY_YEAR ---
+    @classmethod
+    def get_canopy_band(cls):
+        return cls.__CANOPY_BAND__
+
+    @classmethod
+    def get_canopy_year(cls):
+        return cls.__CANOPY_YEAR__
 
     # --- EXPORT_TRANSFORM ---
     @classmethod
@@ -231,13 +311,16 @@ class Config():
         cls.__ENV_FILE__ = Path(value)
 
     @classmethod
-    def set_years(cls, value):
-        cls.__YEARS__ = value
-
-    @classmethod
-    def get_years(cls):
-        return cls.__YEARS__
-
-    @classmethod
-    def get_expected_bands(cls):
-        return [f'S2_{b}' for b in cls.get_s2_bands()] + ['S1_VV', 'S1_VH', 'GEDI_AGBD']
+    def get_expected_bands(cls, list_sats: list[str] = ('Sentinel-2', 'Sentinel-1')):
+        # band names build_dataset gives each satellite, in the order chosen, with GEDI always last
+        names = {'Sentinel-2': [f'S2_{b}' for b in cls.get_s2_bands()],
+                 'Sentinel-1': ['S1_VV', 'S1_VH'],
+                 'Landsat': [f'LANDSAT_{b}' for b in cls.get_landsat_bands()],
+                 cls.get_canopy_band(): ['ETHCanopyHeight'],
+                 'DEM': ['COPERNICUS_DEM']}
+        bands = []
+        for sat in list_sats:
+            if sat not in names:
+                raise ValueError(f'unknown satellite {sat}')
+            bands += names[sat]
+        return bands + ['GEDI_AGBD']

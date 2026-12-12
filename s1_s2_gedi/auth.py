@@ -126,4 +126,31 @@ def save_hf_token(token: str) -> None:
 
     set_key(c.Config.get_env_path(), 'HF_TOKEN', token.strip())
 
+def get_hf_repo_id() -> str:
+    """The user's dataset repo from .env, or the Config default."""
+    repo_id = dotenv_values(c.Config.get_env_path()).get('HF_REPO_ID')
+    return repo_id.strip() if repo_id and repo_id.strip() else c.Config.get_hf_repo_id()
+
+
+def hf_owns_repo(api: hf.HfApi, repo_id: str) -> bool:
+    """True if the token's user (or one of their organisations) owns the repo's namespace."""
+    me = api.whoami()
+    owners = {me['name']} | {o['name'] for o in me.get('orgs', [])}
+    return repo_id.split('/')[0] in owners
+
+
+def save_hf_repo_id(repo_id: str, api: hf.HfApi) -> None:
+    repo_id = (repo_id or '').strip()
+    if repo_id.count('/') != 1 or not all(repo_id.split('/')):
+        raise ValueError("Repo ID must look like 'username/repo-name'")
+    if hf_owns_repo(api, repo_id):
+        # the user's own namespace: create the dataset repo if it doesn't exist yet
+        api.create_repo(repo_id, repo_type = 'dataset', private = True, exist_ok = True)
+    else:
+        try:
+            api.repo_info(repo_id, repo_type = 'dataset')   # someone else's repo must already exist
+        except HfHubHTTPError as e:
+            raise ValueError(f'Dataset repo {repo_id} not found or not visible with this token') from e
+    set_key(c.Config.get_env_path(), 'HF_REPO_ID', repo_id)
+
     

@@ -1,11 +1,11 @@
 
 """ Builds a pipeline for jobs"""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from .config import Config
 from .regions import Site
-from .naming import job_file, s1s2_name, s1s2_folder, s1s2_dir
-from .datasets import cut_region, pieces_from_meta, describe, mangrove_ok, gedi_pixel_counts
+from .naming import job_file, dataset_name, dataset_folder, dataset_dir
+from .datasets import cut_region, pieces_from_meta, describe, mangrove_ok, gedi_pixel_counts, wetland_ok, upland_tropical_ok
 from .exports import latest_operations, export_to_drive, export_status, find_folder, drive_files, delete_file, download
 from googleapiclient.discovery import Resource
 from .hfpush import push_to_hf
@@ -24,6 +24,8 @@ class Job:
     regions: list[Site] # [site] if is small Site, list of piece names otherwise
     tasks: dict[str, dict]
     delete_local: bool
+    mask_type: str = 'Mangrove' # job files saved before these fields existed were mangrove S1 + S2 jobs
+    band_types: list[str] = field(default_factory = lambda: ['Sentinel-2', 'Sentinel-1'])
 
     def save(self):
         target_dir = job_file(self.site)
@@ -35,7 +37,8 @@ class Job:
         regs = [s.to_dict() for s in self.regions]
         return {'site' : self.site.to_dict(), 'years' : self.years,
                 'regions' : regs, 'tasks' : self.tasks,
-                'delete_local' : self.delete_local}
+                'delete_local' : self.delete_local, 'mask_type' : self.mask_type,
+                'band_types' : self.band_types}
 
     @classmethod
     def load_job(cls, site: Site) -> Job | None:
@@ -53,16 +56,33 @@ class Job:
             return Job(**data)
 
 
-def start_job(site: Site, years: list[int], delete_local: bool = False) -> Job:
+def build_mask(mask_type: str, gedi_proj: ee.Projection) -> ee.Image:
+    if mask_type == 'Mangrove':
+        return mangrove_ok(gedi_proj)
+    if mask_type == 'Wetland':
+        return wetland_ok(gedi_proj)
+    if mask_type == 'Upland Tropical':
+        return upland_tropical_ok(gedi_proj)
+    raise ValueError(f'unknown mask type {mask_type}')
+
+
+def start_job(site: Site, years: list[int], list_sats: list[str], mask_type: str, delete_local: bool = False) -> Job:
     '''Responsible for handling the job until its files are exported successfully to Drive.'''
+    list_sats = [s for s in Config.get_band_options() if s in list_sats] # fixed band order, whatever order they were picked in
+    canopy_band, canopy_year = Config.get_canopy_band(), Config.get_canopy_year()
+    if canopy_band in list_sats and set(years) != {canopy_year}:
+        raise ValueError(f'{canopy_band} is only available for {canopy_year}; choose only that year')
     job = Job.load_job(site)
-    if job is None:
-        job = Job(site = site, years = years, tasks = {}, delete_local = delete_local, regions = [])
+    if job is None or job.mask_type != mask_type: # which pieces are kept depends on the mask
+        if job is None:
+            job = Job(site = site, years = years, tasks = {}, delete_local = delete_local, regions = [])
         job.regions = [site]
         if site.tile_km2 is not None:
-            job.regions = pieces_from_meta(cut_region(site), site)
+            job.regions = sorted(pieces_from_meta(cut_region(site, mask_type), site), key = lambda x: x.name)
     job.years = sorted(set(job.years) | set(years))
     job.delete_local = delete_local
+    job.mask_type = mask_type
+    job.band_types = list_sats
     job.save()
 
     running = latest_operations()
@@ -71,21 +91,21 @@ def start_job(site: Site, years: list[int], delete_local: bool = False) -> Job:
     for region in job.regions:
         try:
             info = describe(region)
-            mg_ok = mangrove_ok(info.gedi_proj)
-            counts = gedi_pixel_counts(info, mg_ok)
+            mask_ok = build_mask(job.mask_type, info.gedi_proj)
+            counts = gedi_pixel_counts(info, mask_ok)
         except Exception as e:
             for y in years:
-                key = s1s2_name(region, y)[:100]
+                key = dataset_name(region, y, job.band_types, job.mask_type)[:100]
                 job.tasks[key] = {'region': region.name, 'country': region.country, 'year': y,
                                   'task_id': None, 'stage': f'failed, error type {type(e).__name__}, error message: {str(e)[:300]}'}
             job.save()
             continue
         for y in years:
-            key = s1s2_name(region, y)[:100]
+            key = dataset_name(region, y, job.band_types, job.mask_type)[:100]
             try:
                 if key in job.tasks and job.tasks[key]['stage'] in ['exported', 'downloaded', 'shots_done', 'pushed', 'cleaned']:
                     continue
-                status, task_id = export_to_drive(info, mg_ok, y, counts[str(y)], running) # The progress check happens
+                status, task_id = export_to_drive(info, mask_ok, y, counts[str(y)], running, job.band_types, job.mask_type) # The progress check happens
                 if status in ('started', 'running'):
                     if key in job.tasks and task_id is None: # i.e. when the task exists
                         job.tasks[key]['stage'] = status # Keep the existing task_id intact
@@ -94,7 +114,7 @@ def start_job(site: Site, years: list[int], delete_local: bool = False) -> Job:
                                           'task_id': task_id, 'stage': status}
                 else:
                     job.tasks[key] = {'region': region.name, 'country': region.country, 'year': y,
-                                    'task_id': None, 'stage': None}
+                                      'task_id': None, 'stage': None}
                     if status in ('too_big', 'bad_bands'):
                         job.tasks[key]['stage'] = f'failed: {status}'
                     elif status == 'exists':
@@ -106,7 +126,7 @@ def start_job(site: Site, years: list[int], delete_local: bool = False) -> Job:
                 job.save()
             except Exception as e:
                 job.tasks[key] = {'region': region.name, 'country': region.country, 'year': y,
-                                'task_id': None, 'stage': f'failed, error type {type(e).__name__}, error message: {str(e)[:300]}'}
+                                  'task_id': None, 'stage': f'failed, error type {type(e).__name__}, error message: {str(e)[:300]}'}
                 job.save()
 
     job.save()
@@ -130,16 +150,16 @@ def refresh_job(job: Job) -> list[dict]:
     job.save()
     return [{'name': k, **t, **e_status.get(k, {})} for k, t in job.tasks.items()]
 
-def finish_job(job: Job, service: Resource, api: HfApi):
+def finish_job(job: Job, service: Resource, api: HfApi, repo_id: str):
     """Finish the job by pushing exported tasks to Hugging Face."""
     tasks = job.tasks
 
     for region in job.regions:
         try:
-            reg_dir = s1s2_dir(region)
+            reg_dir = dataset_dir(region, job.band_types, job.mask_type)
             info = describe(region)
-            mg_ok = mangrove_ok(info.gedi_proj)
-            folder_id = find_folder(service = service, name = s1s2_folder(region))
+            mask_ok = build_mask(job.mask_type, info.gedi_proj)
+            folder_id = find_folder(service = service, name = dataset_folder(region, job.band_types, job.mask_type))
             drive = drive_files(service = service, folder_id = folder_id) if folder_id else []
         except Exception as e:
             for k, task in job.tasks.items():
@@ -148,7 +168,7 @@ def finish_job(job: Job, service: Resource, api: HfApi):
             job.save()
             continue
         for y in job.years:
-            key = s1s2_name(region, y)
+            key = dataset_name(region, y, job.band_types, job.mask_type)
             if key[:100] not in tasks: continue
             task = tasks[key[:100]]
             try:
@@ -163,7 +183,7 @@ def finish_job(job: Job, service: Resource, api: HfApi):
                     task['stage'] = 'downloaded'
                     job.save()
                 if task['stage'] == 'downloaded':                      
-                    status, row = shot_number_files(info, mg_ok, y)
+                    status, row = shot_number_files(info, mask_ok, y, job.band_types, job.mask_type)
                     if not (status == 'exists' or (status == 'done' and row['match'])): 
                         task['stage'] = 'failed, shot_number row either not found or does not match'
                         job.save()
@@ -171,7 +191,7 @@ def finish_job(job: Job, service: Resource, api: HfApi):
                     task['stage'] = 'shots_done'
                     job.save()
                 if task['stage'] == 'shots_done':
-                    push_to_hf(region, api, [y])
+                    push_to_hf(region, api, repo_id, job.band_types, job.mask_type, [y])
                     task['stage'] = 'pushed'
                     job.save()
                 if task['stage'] == 'pushed':

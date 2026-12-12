@@ -7,7 +7,7 @@ import pandas as pd
 from s1_s2_gedi.config import Config
 from s1_s2_gedi.presets import bbox_area
 from s1_s2_gedi.auth import (init_ee, get_project, save_hf_token, save_project,
-                             get_hf_token, drive_service, hf_api)
+                             get_hf_token, drive_service, hf_api, get_hf_repo_id, save_hf_repo_id, hf_owns_repo)
 from s1_s2_gedi.presets import all_sites, site_from_bbox, save_new_region
 from s1_s2_gedi.pipeline import Job, start_job, refresh_job, finish_job
 from s1_s2_gedi.settings import PersonalSettings as PS
@@ -31,6 +31,11 @@ def get_drive():
 @st.cache_resource
 def get_hf():
     return hf_api()
+
+@st.cache_data(show_spinner = False)
+def owns_repo(repo_id: str) -> bool:
+    # cached per repo ID so whoami isn't called on every rerun; cleared when the token changes
+    return hf_owns_repo(get_hf(), repo_id)
 
 with st.sidebar:
     st.header('Earth Engine')
@@ -60,6 +65,7 @@ with st.sidebar:
         try:
             save_hf_token(token)
             get_hf.clear()
+            owns_repo.clear()
             st.success('Token saved')
         except Exception as e: 
             st.error(str(e))
@@ -67,6 +73,19 @@ with st.sidebar:
         st.success('Token found')
     else:
         st.warning('No token')
+    repo_id = st.text_input('Dataset repo (username/repo-name)', value = get_hf_repo_id())
+    if st.button('Save repo', use_container_width = True, disabled = not get_hf_token()):
+        try:
+            save_hf_repo_id(repo_id, get_hf())
+            st.success('Repo saved')
+        except Exception as e:
+            st.error(str(e))
+    if get_hf_token():
+        try:
+            mode = 'uploads directly' if owns_repo(get_hf_repo_id()) else 'opens pull requests'
+            st.caption(f'Uploading to {get_hf_repo_id()} ({mode})')
+        except Exception:
+            pass
 
     # Personal settings: locked once exports were started (this session, or a saved job for the site)
     st.header('Settings')
@@ -79,9 +98,13 @@ with st.sidebar:
             'S2_MAX_CLOUD': st.number_input('S2 max cloud (%)', 0.0, 100.0, PS.get_s2_max_cloud(), 1.0, disabled = locked),
             'MIN_SENSITIVITY': st.number_input('GEDI min sensitivity', 0.0, 1.0, PS.get_min_sensitivity(), 0.01, disabled = locked),
             'MANGROVE_MIN_FRACTION': st.number_input('Mangrove min fraction', 0.0, 1.0, PS.get_mangrove_min_fraction(), 0.05, disabled = locked),
+            'WETLAND_MIN_FRACTION': st.number_input('Wetland min fraction', 0.0, 1.0, PS.get_wetland_min_fraction(), 0.05, disabled = locked),
+            'UPLAND_MIN_FRACTION': st.number_input('Upland tropical min fraction', 0.0, 1.0, PS.get_upland_min_fraction(), 0.05, disabled = locked),
             'MAX_SITE_KM2': st.number_input('Max site area (km2)', 1.0, None, PS.get_max_site_km2(), 100.0, disabled = locked),
             'TILE_KM2': st.number_input('Tile area (km2)', 1.0, None, PS.get_tile_km2(), 100.0, disabled = locked),
             'MIN_PIECE_MANGROVE_KM2': st.number_input('Min mangrove per piece (km2)', 0.0, None, PS.get_min_piece_mangrove_km2(), 1.0, disabled = locked),
+            'MIN_PIECE_UPLAND_KM2': st.number_input('Min upland tropical per piece (km2)', 0.0, None, PS.get_min_piece_upland_km2(), 1.0, disabled = locked),
+            'MIN_PIECE_WETLAND_KM2': st.number_input('Min wetland per piece (km2)', 0.0, None, PS.get_min_piece_wetland_km2(), 1.0, disabled = locked),
         }
         s1, s2 = st.columns(2)
         save_settings = s1.form_submit_button('Save', disabled = locked, use_container_width = True)
@@ -155,7 +178,18 @@ else:
     job = Job.load_job(st.session_state['site'])
     if not job: 
         st.caption('Job has not been started')
-    years = st.multiselect('Years', Config.get_years(), default = Config.get_years())
+    band_options, mask_options = Config.get_band_options(), Config.get_mask_options()
+    bands = st.multiselect('Satellite bands', band_options,
+                           default = job.band_types if job else ['Sentinel-2', 'Sentinel-1'])
+    canopy_year = Config.get_canopy_year()
+    if Config.get_canopy_band() in bands: # the canopy height map exists for one year only
+        year_options = [canopy_year]
+        st.caption(f'Canopy height is only available for {canopy_year}, so only {canopy_year} can be exported with it.')
+    else:
+        year_options = Config.get_years()
+    years = st.multiselect('Years', year_options, default = year_options)
+    mask_type = st.selectbox('GEDI mask', mask_options,
+                             index = mask_options.index(job.mask_type) if job and job.mask_type in mask_options else 0) # Defaults to the user selection on reruns
     delete_local = st.checkbox('Delete local S1-S2 files after uploaded (recommended)', value = False)
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -168,12 +202,16 @@ else:
     if start:
         if not st.session_state['ee_ok']:
             st.info('Please sign in to Earth Engine first')
+        elif not bands:
+            st.info('Please choose at least one satellite band')
+        elif not years:
+            st.info('Please choose at least one year')
         else:
             with st.spinner('Starting exports...'):
                 try: 
                     st.session_state.pop('rows', None)
                     st.session_state['job_started'] = True # locks the settings in the sidebar
-                    start_job(st.session_state['site'], years, delete_local)
+                    start_job(st.session_state['site'], years, bands, mask_type, delete_local)
                     ok = True
                 except Exception as e:
                     st.error(f'An error happened while starting exports, error type {type(e).__name__}, message: {str(e)[:200]}')
@@ -203,7 +241,7 @@ else:
                 try:
                     st.session_state.pop('rows', None)
                     refresh_job(job)
-                    finish_job(job, get_drive(), get_hf())
+                    finish_job(job, get_drive(), get_hf(), get_hf_repo_id())
                     ok = True
                 except Exception as e:
                     st.error(f'An error happened while finishing exports, error type {type(e).__name__}, message: {str(e)[:200]}')

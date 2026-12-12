@@ -104,7 +104,7 @@ def compare(new_agbd: np.ndarray, old_agbd: np.ndarray) -> dict[str, int]:
 def read_old_band15(path: str | Path) -> tuple[np.ndarray, dict, Affine]:
     with rasterio.open(path) as src:
         names = list(src.descriptions)
-        band = names.index('GEDI_AGBD') + 1 if 'GEDI_AGBD' in names else 15
+        band = names.index('GEDI_AGBD') + 1 if 'GEDI_AGBD' in names else src.count # GEDI is always the last band
         out = np.empty((src.height, src.width), np.float32)
         for _, win in src.block_windows(band):
             out[win.row_off:win.row_off + win.height, win.col_off:win.col_off + win.width] = src.read(band, window=win)

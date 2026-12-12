@@ -15,6 +15,12 @@ def prepare_s2(image: ee.Image) -> ee.Image:
              .And(scl.neq(9)).And(scl.neq(10)).And(scl.neq(11)))
     return image.updateMask(clear).select(Config.get_s2_bands()).divide(10000).resample('bilinear')
 
+def prepare_landsat(image: ee.Image) -> ee.Image:
+    qa = image.select('QA_PIXEL')
+    cloud_shadow_bitmask = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)
+    mask = qa.bitwiseAnd(cloud_shadow_bitmask).eq(0)
+    return image.updateMask(mask)
+
 
 def gedi_quality(image: ee.Image) -> ee.Image:
     min_sensitivity = PS.get_min_sensitivity()
@@ -29,39 +35,86 @@ def worldcover() -> ee.Image:
 def gedi_projection(aoi: ee.Geometry) -> ee.Projection:
     return ee.ImageCollection(Config.GEDI_ID).filterBounds(aoi).first().projection()
 
+# Mask functions
+
 def mangrove_ok(gedi_proj: ee.Projection) -> ee.Image:
     return (worldcover().eq(95).unmask(0)
             .reduceResolution(reducer = ee.Reducer.mean(), maxPixels = 1024)
             .reproject(crs = gedi_proj)
             .gte(PS.get_mangrove_min_fraction() - 1e-6))
 
+def upland_tropical_ok(gedi_proj: ee.Projection) -> ee.Image:
+    return (worldcover().eq(10).unmask(0)
+            .reduceResolution(reducer = ee.Reducer.mean(), maxPixels = 1024)
+            .reproject(crs = gedi_proj)
+            .gte(PS.get_upland_min_fraction() - 1e-6))
 
-def build_dataset(info: RegionInfo, mg_ok: ee.Image, year: int) -> ee.Image:
-    # The 15-band S1-S2-GEDI image, exactly as the original export built it.
-    site, aoi= info.site, info.aoi
-    start, end = window(year)
-    s2 = (ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterBounds(aoi).filterDate(start, end)
+def wetland_ok(gedi_proj: ee.Projection) -> ee.Image:
+    return (worldcover().eq(90).unmask(0)
+            .reduceResolution(reducer = ee.Reducer.mean(), maxPixels = 1024)
+            .reproject(crs = gedi_proj)
+            .gte(PS.get_wetland_min_fraction() - 1e-6))
+
+# Band functions
+
+def build_s2(site: Site, aoi: ee.Geometry, start: str, end: str) -> ee.Image:
+    return (ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterBounds(aoi).filterDate(start, end)
           .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', site.get_cloud_limit())).map(prepare_s2)
           .median().rename(['S2_' + b for b in Config.get_s2_bands()]).clip(aoi))
-    s1 = (ee.ImageCollection('COPERNICUS/S1_GRD').filterBounds(aoi).filterDate(start, end)
-          .filter(ee.Filter.eq('instrumentMode', 'IW'))
-          .filter(ee.Filter.eq('orbitProperties_pass', 'ASCENDING'))
-          .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
-          .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
-          .select(['VV', 'VH']).map(lambda img: img.resample('bilinear'))
-          .median().rename(['S1_VV', 'S1_VH']).clip(aoi))
+
+def build_s1(aoi: ee.Geometry, start: str, end: str) -> ee.Image:
+    return (ee.ImageCollection('COPERNICUS/S1_GRD').filterBounds(aoi).filterDate(start, end)
+              .filter(ee.Filter.eq('instrumentMode', 'IW'))
+              .filter(ee.Filter.eq('orbitProperties_pass', 'ASCENDING'))
+              .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+              .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+              .select(['VV', 'VH']).map(lambda img: img.resample('bilinear'))
+              .median().rename(['S1_VV', 'S1_VH']).clip(aoi))
+
+def build_canopy(aoi: ee.Geometry) -> ee.Image:
+    '''If used, years have to be changed to only 2020'''
+    return (ee.Image('users/nlang/ETH_GlobalCanopyHeight_2020_10m_v1')
+            .rename('ETHCanopyHeight').clip(aoi))
+
+def build_landsat(site: Site, aoi: ee.Geometry, start: str, end: str) -> ee.Image:
+    return (ee.ImageCollection('LANDSAT/LC08/C02/T1_L2').filterBounds(aoi).filterDate(start, end)
+               .filter(ee.Filter.lt('CLOUD_COVER', site.get_cloud_limit())).map(prepare_landsat)
+               .select(['SR_' + b for b in Config.get_landsat_bands()])
+               .median().rename(['LANDSAT_' + b for b in Config.get_landsat_bands()]).clip(aoi))
+
+def build_dem(aoi: ee.Geometry) -> ee.Image:
+    dem_col = ee.ImageCollection("COPERNICUS/DEM/GLO30").filterBounds(aoi).select('DEM')
+    return (dem_col.mosaic().setDefaultProjection(dem_col.first().projection())
+            .rename('COPERNICUS_DEM').clip(aoi))
+
+def build_dataset(info: RegionInfo, mask_ok: ee.Image, year: int, list_satellites: list[str]) -> ee.Image:
+
+    site, aoi= info.site, info.aoi
+    start, end = window(year)
+    parts = [] # collected separately: starting from ee.Image() would add an empty 'constant' band
+    for sat in list_satellites:
+        if sat == 'Sentinel-1':
+            parts.append(build_s1(aoi, start, end))
+        elif sat == 'Sentinel-2':
+            parts.append(build_s2(site, aoi, start, end))
+        elif sat == 'Canopy height':
+            parts.append(build_canopy(aoi))
+        elif sat == 'Landsat':
+            parts.append(build_landsat(site, aoi, start, end))
+        elif sat == 'DEM':
+            parts.append(build_dem(aoi))
     gedi = (ee.ImageCollection(Config.GEDI_ID).filterBounds(aoi).filterDate(start, end)
-            .map(lambda im: im.select('agbd').updateMask(gedi_quality(im)).updateMask(mg_ok))
+            .map(lambda im: im.select('agbd').updateMask(gedi_quality(im)).updateMask(mask_ok))
             .sort('system:time_start').mosaic().rename('GEDI_AGBD').clip(aoi))
-    return s2.addBands(s1).addBands(gedi).toFloat().clip(aoi)
+    return ee.Image.cat(parts + [gedi]).toFloat().clip(aoi)
 
 
-def raster_pixels(info: RegionInfo, mg_ok: ee.Image, year: int) -> pd.DataFrame:
+def raster_pixels(info: RegionInfo, mask_ok: ee.Image, year: int) -> pd.DataFrame:
     # Every GEDI pixel of the same mosaic, with its 25 m cell (pixel units), agbd, beam and delta_time.
     aoi, proj = info.aoi, info.gedi_proj
     start, end = window(year)
     mosaic = (ee.ImageCollection(Config.GEDI_ID).filterBounds(aoi).filterDate(start, end)
-              .map(lambda im: im.select(['agbd', 'beam', 'delta_time']).updateMask(gedi_quality(im)).updateMask(mg_ok))
+              .map(lambda im: im.select(['agbd', 'beam', 'delta_time']).updateMask(gedi_quality(im)).updateMask(mask_ok))
               .sort('system:time_start').mosaic())
     cols = ['px', 'py', 'agbd', 'beam', 'delta_time']
     samples = (mosaic.addBands(ee.Image.pixelCoordinates(proj).rename(['px', 'py']))
@@ -86,7 +139,7 @@ def table_shots(info: RegionInfo, year: int) -> pd.DataFrame:
     shots = (ee.FeatureCollection([ee.FeatureCollection(t) for t in ids]).flatten()
              .filterBounds(aoi.buffer(100))
              .filter(ee.Filter.eq('l4_quality_flag', 1)).filter(ee.Filter.eq('degrade_flag', 0))
-             .filter(ee.Filter.gte('sensitivity', Config.get_min_sensitivity())).filter(ee.Filter.gte('agbd', 0)))
+             .filter(ee.Filter.gte('sensitivity', PS.get_min_sensitivity())).filter(ee.Filter.gte('agbd', 0)))
 
     def with_xy(f: ee.Feature) -> ee.Feature:
         xy = f.geometry().transform(info.crs, 0.01).coordinates() # Can swap with info.gedi_proj, but it likely gives grid units, this gives meters
@@ -128,7 +181,7 @@ def _geometry_from_spec(spec: dict) -> tuple[ee.Geometry, str]:
         similar = (ee.FeatureCollection(GAUL[lvl]).filter(ee.Filter.eq('GAUL0_NAME', spec['country']))
                     .filter(ee.Filter.stringContains(f'GAUL{lvl}_NAME', spec.get('search', spec['name'])))
                     .aggregate_array(f'GAUL{lvl}_NAME').distinct().getInfo())
-        print(f"   '{spec['name']}' not in GAUL level {lvl}. Similar names: {similar or 'none'}")
+        print(f"'{spec['name']}' not in GAUL level {lvl}. Similar names: {similar or 'none'}")
         if 'fallback_bbox' in spec:
             return ee.Geometry.Rectangle(spec['fallback_bbox']), f"rectangle (fallback) {spec['fallback_bbox']}"
         raise ValueError('No boundary found; set a bbox or polygon for this region.')
@@ -172,23 +225,23 @@ def describe(site: Site) -> RegionInfo:
                       area_km2 = area)
 
 
-def file_dims(info: RegionInfo) -> list[int] | None:
+def file_dims(info: RegionInfo, n_bands: int) -> list[int] | None:
     # smallest fileDimensions box (multiples of 256 px) that holds the region; None if over 16 GiB -> tiles
     aoi = info.aoi
     ring = aoi.bounds(1).transform(ee.Projection(info.crs), 1).coordinates().get(0).getInfo()
     xs, ys = [p[0] for p in ring], [p[1] for p in ring]
     w = (math.ceil((max(xs) - min(xs)) / 10 / 256) + 1) * 256
     h = (math.ceil((max(ys) - min(ys)) / 10 / 256) + 1) * 256
-    return [w, h] if w * h * 15 * 4 < 2 ** 34 else None
+    return [w, h] if w * h * n_bands * 4 < 2 ** 34 else None
 
-def gedi_pixel_counts(info: RegionInfo, mg_ok: ee.Image):
+def gedi_pixel_counts(info: RegionInfo, mask_ok: ee.Image):
     # usable GEDI pixels (quality + 100% mangrove) per year, same rules as band 15, one Earth Engine request
     aoi = info.aoi
     counts = {}
     for y in Config.get_years():
         start, end = window(y)
         m = (ee.ImageCollection(Config.GEDI_ID).filterBounds(aoi).filterDate(start, end)
-             .map(lambda im: im.select('agbd').updateMask(gedi_quality(im)).updateMask(mg_ok)).mosaic())
+             .map(lambda im: im.select('agbd').updateMask(gedi_quality(im)).updateMask(mask_ok)).mosaic())
         counts[str(y)] = m.reduceRegion(reducer=ee.Reducer.count(), geometry=aoi, crs=info.crs,
                                         crsTransform=info.gx, maxPixels=1e10, tileScale=4).get('agbd', 0)
     return {y: int(v or 0) for y, v in ee.Dictionary(counts).getInfo().items()}
@@ -199,16 +252,18 @@ def piece_bbox(meta: dict[str, object], k: int) -> list[float]:
             round(meta['W'] + (col + 1) * meta['dlon'], 6), round(meta['N'] - row * meta['dlat'], 6)]
 
 
-def cut_region(site: Site) -> dict[str, object]:
-
+def cut_region(site: Site, mask_type: str) -> dict[str, object]:
+    '''Cut the site into pieces, keeping those with at least the minimum area of the mask's land cover.'''
     if site.tile_km2 is None:
         raise ValueError(f'Site {site.name} must have a valid TILE_KM2 value')
-    
-    min_mangrove_km2 = PS.get_min_piece_mangrove_km2()
+
+    min_piece_km2 = {'Mangrove': PS.get_min_piece_mangrove_km2, 'Wetland': PS.get_min_piece_wetland_km2,
+                     'Upland Tropical': PS.get_min_piece_upland_km2}[mask_type]()
+    cover = mask_type.lower().replace(' ', '_')   # 'mangrove' keeps the keys of tiling files saved before masks existed
     aoi, how = resolve_aoi(site)
-    path = tiling_file(site)
+    path = tiling_file(site, mask_type)
     params = {'aoi': site.aoi, 'tile_km2': site.tile_km2, 'snap_deg': Config.get_snap_deg(),
-              'min_mangrove_km2': min_mangrove_km2}
+              f'min_{cover}_km2': min_piece_km2}
     meta = None
     if path.exists():
         with open(path, encoding = 'utf-8') as f:
@@ -230,21 +285,21 @@ def cut_region(site: Site) -> dict[str, object]:
     km2 = meta['dlon'] * 111.32 * math.cos(math.radians((meta['S'] + meta['N']) / 2)) * meta['dlat'] * 110.57
     print(f"{site.name}: box W{meta['W']} S{meta['S']} E{meta['E']} N{meta['N']} -> {meta['nx']} cols x {meta['ny']} rows, "
           f"piece {meta['dlon']:.4f}° x {meta['dlat']:.4f}° (~{km2:,.0f} km²)")
-    mangrove_img = ee.Image.pixelArea().updateMask(worldcover().eq(95))
+    cover_img = ee.Image.pixelArea().updateMask(worldcover().eq(Config.get_mask_worldcover_classes()[mask_type]))
     for k in range(1, meta['nx'] * meta['ny'] + 1):
         if str(k) in meta['pieces']:
             continue                                      # already checked in an earlier run
         bbox = piece_bbox(meta, k)
         part = aoi.intersection(ee.Geometry.Rectangle(bbox), ee.ErrorMargin(100))
-        area = mangrove_img.reduceRegion(reducer=ee.Reducer.sum(), geometry=part, scale=100,
+        area = cover_img.reduceRegion(reducer=ee.Reducer.sum(), geometry=part, scale=100,
                                          maxPixels=1e10, tileScale=4).get('area')
         m = ee.Number(ee.Algorithms.If(area, area, 0)).divide(1e6).getInfo()
-        keep = m >= min_mangrove_km2
-        meta['pieces'][str(k)] = {'bbox': bbox, 'mangrove_km2': round(m, 2), 'keep': keep}
+        keep = m >= min_piece_km2
+        meta['pieces'][str(k)] = {'bbox': bbox, f'{cover}_km2': round(m, 2), 'keep': keep}
         path.parent.mkdir(parents = True, exist_ok = True)
         with open(path, 'w', encoding = 'utf-8') as f:
             json.dump(meta, f, indent=1)                  # saved after every piece, so an interrupted run resumes
-        print(f"{site.name}{k}: {bbox} mangrove {m:,.1f} km²{'' if keep else ' -> skipped'}")
+        print(f"{site.name}{k}: {bbox} {mask_type.lower()} {m:,.1f} km²{'' if keep else ' -> skipped'}")
     return meta
 
 def pieces_from_meta(meta: dict[str, object], site: Site) -> list[Site]:
