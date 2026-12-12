@@ -1,4 +1,4 @@
-# S1-S2-GEDI fetcher
+# LazySatelliteAssistant
 
 A small app for building biomass training data from satellite images and GEDI. You pick a site (or draw one on
 a map), choose which satellite bands to include and which land cover to keep GEDI shots for, and the app:
