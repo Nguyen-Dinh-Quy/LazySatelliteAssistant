@@ -14,8 +14,10 @@ from huggingface_hub import HfApi
 from huggingface_hub.errors import HfHubHTTPError
 from googleapiclient.errors import HttpError
 from google.auth.exceptions import RefreshError
-import ee
-import json
+import ee, os
+import json, pandas as pd
+from datetime import datetime
+from pathlib import Path
 
 @dataclass
 class Job:
@@ -26,6 +28,8 @@ class Job:
     delete_local: bool
     mask_type: str = 'Mangrove' # job files saved before these fields existed were mangrove S1 + S2 jobs
     band_types: list[str] = field(default_factory = lambda: ['Sentinel-2', 'Sentinel-1'])
+    start_time: str | None = None
+    end_time: str | None = None
 
     def save(self):
         target_dir = job_file(self.site)
@@ -38,7 +42,7 @@ class Job:
         return {'site' : self.site.to_dict(), 'years' : self.years,
                 'regions' : regs, 'tasks' : self.tasks,
                 'delete_local' : self.delete_local, 'mask_type' : self.mask_type,
-                'band_types' : self.band_types}
+                'band_types' : self.band_types, 'start_time': self.start_time, 'end_time': self.end_time}
 
     @classmethod
     def load_job(cls, site: Site) -> Job | None:
@@ -46,7 +50,12 @@ class Job:
         target_dir = job_file(site)
         if not target_dir.exists():
             return None
-        with open(target_dir, encoding = 'utf-8') as f:
+        return cls.load_file(target_dir)
+
+    @classmethod
+    def load_file(cls, path: Path) -> Job:
+
+        with open(path, encoding = 'utf-8') as f:
             data = json.load(f)
             data['site'] = Site(**data['site'])
             regs, rep = data['regions'], []
@@ -68,6 +77,7 @@ def build_mask(mask_type: str, gedi_proj: ee.Projection) -> ee.Image:
 
 def start_job(site: Site, years: list[int], list_sats: list[str], mask_type: str, delete_local: bool = False) -> Job:
     '''Responsible for handling the job until its files are exported successfully to Drive.'''
+    start_time = datetime.now().isoformat() # text, so it can be saved as JSON
     list_sats = [s for s in Config.get_band_options() if s in list_sats] # fixed band order, whatever order they were picked in
     canopy_band, canopy_year = Config.get_canopy_band(), Config.get_canopy_year()
     if canopy_band in list_sats and set(years) != {canopy_year}:
@@ -83,6 +93,7 @@ def start_job(site: Site, years: list[int], list_sats: list[str], mask_type: str
     job.delete_local = delete_local
     job.mask_type = mask_type
     job.band_types = list_sats
+    if job.start_time is None: job.start_time = start_time # a restart keeps the first start time
     job.save()
 
     running = latest_operations()
@@ -199,11 +210,29 @@ def finish_job(job: Job, service: Resource, api: HfApi, repo_id: str):
                         delete_file(service, f, reg_dir if job.delete_local else None)
                     task['stage'] = 'cleaned'
                     job.save()
+                task['end_time'] = datetime.now().isoformat()
+                job.save()
             except (HttpError, RefreshError, ee.EEException, HfHubHTTPError, OSError,
                     RuntimeError, KeyError, ValueError, TypeError) as e:
                 task['stage'] = f'failed, error type {type(e).__name__}, error message: {str(e)[:200]}'
                 job.save()
-                continue                    
+                continue      
+    job.end_time = datetime.now().isoformat()
+    job.save()
+
+def job_history() -> pd.DataFrame:
+    folder_path = Path(os.path.join(Config.get_work_dir(), 'jobs'))
+    tbdf = []
+    for file in folder_path.rglob('*.json'):
+        job = Job.load_file(file) # fills in defaults for fields that older job files don't have
+        tbdf.append({'Country': job.site.country, 'Site name': job.site.name, 'Mask type': job.mask_type,
+                     'Number of tasks': len(job.tasks), 'Band types': job.band_types, 'Delete local file choice': job.delete_local,
+                     'Started at': job.start_time, 'Ended at': job.end_time})
+    tbdf.sort(key = lambda x: (x['Country'], x['Site name']))
+    df = pd.DataFrame(tbdf)
+    df['No.'] = range(len(df))
+    return df
+
                 
                     
                     
@@ -212,5 +241,3 @@ def finish_job(job: Job, service: Resource, api: HfApi, repo_id: str):
                 
 
 
-    
-        

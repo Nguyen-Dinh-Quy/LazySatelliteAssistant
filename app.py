@@ -9,10 +9,10 @@ from s1_s2_gedi.presets import bbox_area
 from s1_s2_gedi.auth import (init_ee, get_project, save_hf_token, save_project,
                              get_hf_token, drive_service, hf_api, get_hf_repo_id, save_hf_repo_id, hf_owns_repo)
 from s1_s2_gedi.presets import all_sites, site_from_bbox, save_new_region
-from s1_s2_gedi.pipeline import Job, start_job, refresh_job, finish_job
+from s1_s2_gedi.pipeline import Job, start_job, refresh_job, finish_job, job_history
 from s1_s2_gedi.settings import PersonalSettings as PS
 
-st.set_page_config(page_title = 'S1-S2_GEDI fetcher', layout = 'wide', page_icon ="🦈")
+st.set_page_config(page_title = 'LazySatelliteAssistant', layout = 'wide', page_icon ="🦈")
 if 'ee_ok' not in st.session_state:
     saved = get_project()
     if saved:
@@ -119,7 +119,8 @@ with st.sidebar:
 
 
 # Main tabs: choosing a saved site from the list or draw a new site
-tab_pick, tab_draw = st.tabs(['Pick a site', 'Draw a new site'])
+st.session_state['usage_history'] = job_history()
+tab_pick, tab_draw, use_history = st.tabs(['Pick a site', 'Draw a new site', 'Usage history'])
 with tab_pick:
     sites = all_sites()
     key = st.selectbox('Site', list(sites), format_func = lambda k: f'{k[0]} / {k[1]}') # select the site
@@ -165,6 +166,9 @@ with tab_draw:
             except Exception as e:
                 st.error(f'Error: {type(e).__name__}, message: {str(e)[:200]}')
 
+with use_history:
+    st.info(f'Uses of this software so far: {len(st.session_state['usage_history'])} sites')
+    st.dataframe(st.session_state['usage_history'])
 
 if 'site' in st.session_state:
     s = st.session_state['site']
