@@ -10,5 +10,4 @@ if not exist "%USERPROFILE%\.streamlit\credentials.toml" (
   echo [general]> "%USERPROFILE%\.streamlit\credentials.toml"
   echo email = "">> "%USERPROFILE%\.streamlit\credentials.toml"
 )
-uv run --python ">=3.13" --with-requirements requirements.txt streamlit run app.py
-pause
+uv run --python 3.13 --with-requirements requirements.txt python desktop.py

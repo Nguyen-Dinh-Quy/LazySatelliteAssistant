@@ -10,3 +10,4 @@ python-dotenv
 streamlit
 streamlit-folium
 folium
+pywebview

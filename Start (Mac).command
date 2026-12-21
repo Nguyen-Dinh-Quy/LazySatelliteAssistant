@@ -9,4 +9,4 @@ if [ ! -f "$HOME/.streamlit/credentials.toml" ]; then
   mkdir -p "$HOME/.streamlit"
   printf '[general]\nemail = ""\n' > "$HOME/.streamlit/credentials.toml"
 fi
-uv run --python ">=3.13" --with-requirements requirements.txt streamlit run app.py
+uv run --python 3.13 --with-requirements requirements.txt python desktop.py

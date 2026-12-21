@@ -16,10 +16,12 @@ With Sentinel-2 + Sentinel-1, files are about 1 GB per 1,000 km² per year, so d
 
 You need your own Google Cloud project, your own Drive and your own Hugging Face account.
 
-1. **Python 3.13 or newer**, then in this folder:
+1. **Python:** nothing to do if you start the app with `Start (Windows).bat` or `Start (Mac).command`; they
+   install everything. To run it from a terminal instead, install **Python 3.13** and, in this folder:
    ```
    pip install -r requirements.txt
    ```
+   (Newer Python versions may fail to install `pywebview` on Windows.)
 2. **Google Cloud project:**
    - create a project (or use an existing one) at [console.cloud.google.com](https://console.cloud.google.com)
      and register it for Earth Engine at
@@ -31,8 +33,9 @@ You need your own Google Cloud project, your own Drive and your own Hugging Face
    [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens). With a fine-grained token, give it
    write access to your dataset repo (and permission to open pull requests if you upload to someone else's).
 4. Start the app (see below) and fill in the sidebar:
-   - **Earth Engine project:** your project id, then **Sign in and save**. A browser tab opens for Google
-     sign-in. **Tick every permission box**: Drive access is needed, not only Earth Engine.
+   - **Earth Engine project:** your project id, then **Sign in and save**. Google sign-in opens
+     in your web browser. **Tick every permission box**: Drive access is needed, not only Earth Engine. Then go
+     back to the app window.
    - **Hugging Face:** paste the token and **Save token**.
    - **Dataset repo:** type `username/repo-name` and **Save repo** (see
      [Where uploads go](#where-uploads-go)).
@@ -45,14 +48,24 @@ error, ask the maintainer to share the asset with your Google account.
 
 ## Running
 
+Double click `Start (Windows).bat` or `Start (Mac).command`. The first time, it installs
+[uv](https://docs.astral.sh/uv/), Python 3.13 and the requirements, so it takes a few minutes. The app then opens
+in its own window. Or, from a terminal in this folder:
+
 ```
-python -m streamlit run app.py
+python desktop.py
 ```
 
-(`streamlit run app.py` also works if Python's Scripts folder is on your PATH.) The app opens in your browser.
-Stop it with **Ctrl+C** in the terminal. **After pulling code changes, stop and start it again**; reloading the
-browser page is not enough. Or double click `Start (Windows).bat` or `Start (Mac).command`, which install the
-requirements and start the app.
+To stop the app, close its window; you are asked to confirm first. Closing it while **Download & upload** runs
+interrupts that step; start the app again and press the same button to continue (see
+[Run the job](#3-run-the-job)). **After pulling code changes, close the window and start the
+app again.**
+
+On Windows the window uses Microsoft Edge WebView2, which comes with Windows 11. On an older Windows 10 PC, if no
+window appears, install the
+[WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+
+To use the app in a browser instead, run `python -m streamlit run app.py`.
 
 ### 1. Choose a site
 
